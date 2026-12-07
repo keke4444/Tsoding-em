@@ -171,6 +171,14 @@
 
 ;;; helm
 
+;; Extra Helm extensions installed by kali-emacs30/install.sh.
+(let ((site (expand-file-name "site-lisp" user-emacs-directory)))
+  (add-to-list 'load-path (expand-file-name "helm-git-grep" site))
+  (add-to-list 'load-path (expand-file-name "helm-cmd-t" site)))
+(require 'helm)
+(require 'helm-git-grep)
+(require 'helm-cmd-t)
+
 (setq helm-ff-transformer-show-only-basename nil)
 
 (global-set-key (kbd "C-c h t") 'helm-cmd-t)
