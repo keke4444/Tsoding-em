@@ -37,11 +37,31 @@ for item in .emacs .emacs.custom.el .emacs.local .emacs.rc .emacs.snippets; do
   fi
 done
 
-echo "[1/3] Simulate installation using local packages only"
-sudo apt-get --no-download --simulate install -y "${DEBS[@]}"
+[[ -s "$B/Packages" ]] || { echo "Bundle is missing its local package index."; exit 1; }
+chmod 755 "$WORK" "$B" "$B/apt-debs"
+mkdir -p "$WORK/apt-lists/partial" "$WORK/empty-sources"
+printf 'deb [trusted=yes] file:%s ./\n' "$B" > "$WORK/offline.list"
+apt_options=(
+  -o "Dir::Etc::sourcelist=$WORK/offline.list"
+  -o "Dir::Etc::sourceparts=$WORK/empty-sources"
+  -o "Dir::State::lists=$WORK/apt-lists"
+  -o Acquire::Languages=none
+  -o APT::Get::List-Cleanup=false
+)
+mapfile -t root_packages < <(cut -f1 "$B/system-packages.lock")
+emacs_package_version="$(sed -n 's/^EmacsPackage=//p' "$B/BUILD-INFO")"
+for i in "${!root_packages[@]}"; do
+  case "${root_packages[i]%%:*}" in
+    emacs-gtk|emacs-bin-common) root_packages[i]+="=$emacs_package_version" ;;
+  esac
+done
 
-echo "[2/3] Install the complete local Debian package set (network downloads disabled)"
-sudo apt-get --no-download install -y "${DEBS[@]}"
+echo "[1/3] Simulate installation using the bundled package index"
+sudo apt-get "${apt_options[@]}" update
+sudo apt-get "${apt_options[@]}" --simulate --no-install-recommends --no-remove install "${root_packages[@]}"
+
+echo "[2/3] Install using the bundled file repository"
+sudo apt-get "${apt_options[@]}" --no-install-recommends --no-remove install -y "${root_packages[@]}"
 
 echo "[3/3] Restore Emacs configuration, ELPA packages and public GPG keyring"
 command -v rsync >/dev/null || { echo "rsync is missing from the offline dependency set."; exit 1; }

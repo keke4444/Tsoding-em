@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build a machine-specific offline bundle from the working Kali Emacs 30.2 host.
-# Resolve current Kali candidates and materialize providers for virtual dependencies.
+# Use APT to select compatible dependency sets for the baseline and source system.
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -17,7 +17,7 @@ EMACS_BIN="${EMACS_BIN:-/usr/bin/emacs}"
 VERSION="$("$EMACS_BIN" --version | sed -n '1s/^GNU Emacs //p')"
 [[ "$VERSION" == 30.2 ]] || { echo "Expected Emacs 30.2, got $VERSION"; exit 1; }
 [[ "$(dpkg --print-architecture)" == amd64 ]] || { echo "Only amd64 is supported."; exit 1; }
-for cmd in rsync dpkg-query apt-get dpkg-deb apt-cache; do
+for cmd in rsync dpkg-query apt-get dpkg-deb dpkg-scanpackages; do
   command -v "$cmd" >/dev/null || { echo "Missing command: $cmd"; exit 1; }
 done
 
@@ -60,173 +60,22 @@ dpkg-query -W -f='${binary:Package}\t${Version}\n' "${ROOT_PKGS[@]}" > "$B/syste
 } > "$B/BUILD-INFO"
 
 echo "[1/4] Resolve the Debian dependency closure"
-if ! command -v apt-rdepends >/dev/null; then
-  sudo apt-get update
-  sudo apt-get install -y apt-rdepends
-fi
 sudo apt-get update
+apt_options=(--simulate --no-install-recommends --no-remove)
+plan_roots=("emacs-gtk=$EMACS_PKG_VERSION" "emacs-bin-common=$EMACS_PKG_VERSION" "${ROOT_PKGS[@]:2}")
+LC_ALL=C apt-get "${apt_options[@]}" -o Dir::State::status=/dev/null install "${plan_roots[@]}" > "$WORK/baseline-plan"
+LC_ALL=C apt-get "${apt_options[@]}" install "${plan_roots[@]}" > "$WORK/source-plan"
 
-apt_candidate() {
-  LC_ALL=C apt-cache policy "$1" 2>/dev/null |
-    awk '$1 == "Candidate:" { print $2; exit }'
-}
-installed_version() {
-  dpkg-query -W -f='${Version}' "$1" 2>/dev/null || true
-}
-installed_status() {
-  dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null || true
-}
-virtual_providers() {
-  apt-cache showpkg "$1" 2>/dev/null |
-    awk '/^Reverse Provides:/ { in_providers=1; next }
-         in_providers && NF { print $1 }'
-}
-choose_provider() {
-  local virtual="$1" provider status candidate
-  local -a providers=()
-  mapfile -t providers < <(virtual_providers "$virtual")
+awk '/^Inst / {
+  version = $3
+  if (version ~ /^\[/) version = $4
+  sub(/^\(/, "", version)
+  print $2 "=" version
+}' "$WORK/baseline-plan" "$WORK/source-plan" | sort -u > "$WORK/package-specs"
 
-  # Prefer a provider already installed on this machine, then a provider
-  # available from the current APT repositories.
-  for provider in "${providers[@]}"; do
-    status="$(installed_status "$provider")"
-    if [[ "$status" == ii* ]]; then
-      printf '%s\n' "$provider"
-      return 0
-    fi
-  done
-  for provider in "${providers[@]}"; do
-    candidate="$(apt_candidate "$provider")"
-    if [[ -n "$candidate" && "$candidate" != "(none)" ]]; then
-      printf '%s\n' "$provider"
-      return 0
-    fi
-  done
-  return 1
-}
-
-# apt-rdepends lists virtual dependency names as well as real packages.
-# Resolve each virtual name to one real provider and add that provider as a
-# root, then recalculate the closure so the provider's own dependencies are
-# included. Repeat until no new provider roots are discovered.
-declare -A ROOT_SET=()
-declare -A VIRTUAL_PROVIDER=()
-for pkg in "${ROOT_PKGS[@]}"; do ROOT_SET["$pkg"]=1; done
-
-while :; do
-  ROOTS=("${!ROOT_SET[@]}")
-  mapfile -t DEPS < <(apt-rdepends "${ROOTS[@]}" 2>/dev/null | awk '!/^ / && NF {print $1}' | sort -u)
-  NEW_PROVIDER=0
-  UNRESOLVED=()
-
-  for pkg in "${DEPS[@]}"; do
-    candidate="$(apt_candidate "$pkg")"
-    installed="$(installed_version "$pkg")"
-    if [[ ( -n "$candidate" && "$candidate" != "(none)" ) || -n "$installed" ]]; then
-      continue
-    fi
-    if [[ -n "${VIRTUAL_PROVIDER[$pkg]:-}" ]]; then
-      continue
-    fi
-
-    provider="$(choose_provider "$pkg" || true)"
-    if [[ -n "$provider" ]]; then
-      VIRTUAL_PROVIDER["$pkg"]="$provider"
-      echo "  Resolved virtual dependency: $pkg -> $provider"
-      if [[ -z "${ROOT_SET[$provider]:-}" ]]; then
-        ROOT_SET["$provider"]=1
-        NEW_PROVIDER=1
-      fi
-    else
-      UNRESOLVED+=("$pkg")
-    fi
-  done
-
-  if (( NEW_PROVIDER )); then
-    continue
-  fi
-  if (("${#UNRESOLVED[@]}" > 0)); then
-    printf 'Unresolved virtual/dependency names:\n' >&2
-    printf '  %s\n' "${UNRESOLVED[@]}" >&2
-    echo "Cannot create a complete offline dependency set; stopping." >&2
-    exit 1
-  fi
-  break
-done
-
-# Recalculate once using the final root set, including all selected providers.
-ROOTS=("${!ROOT_SET[@]}")
-mapfile -t DEPS < <(apt-rdepends "${ROOTS[@]}" 2>/dev/null | awk '!/^ / && NF {print $1}' | sort -u)
-
-echo "[2/4] Download current candidate versions for all real dependencies"
-MISSING="$B/missing-packages.log"
-: > "$MISSING"
-
-find_cached_deb() {
-  local package="$1" version="$2" wanted_arch="$3"
-  local deb deb_pkg deb_ver deb_arch base_package
-  base_package="${package%%:*}"
-  for deb in /var/cache/apt/archives/*.deb; do
-    [[ -f "$deb" ]] || continue
-    deb_pkg="$(dpkg-deb -f "$deb" Package 2>/dev/null || true)"
-    deb_ver="$(dpkg-deb -f "$deb" Version 2>/dev/null || true)"
-    deb_arch="$(dpkg-deb -f "$deb" Architecture 2>/dev/null || true)"
-    if [[ "$deb_pkg" == "$base_package" && "$deb_ver" == "$version" &&
-          ( -z "$wanted_arch" || "$deb_arch" == "$wanted_arch" || "$deb_arch" == all ) ]]; then
-      printf '%s\n' "$deb"
-      return 0
-    fi
-  done
-  return 1
-}
-
-TOTAL="${#DEPS[@]}"
-COUNT=0
-for pkg in "${DEPS[@]}"; do
-  COUNT=$((COUNT + 1))
-  # Virtual names are represented by the real provider package added above.
-  if [[ -n "${VIRTUAL_PROVIDER[$pkg]:-}" ]]; then
-    continue
-  fi
-
-  candidate="$(apt_candidate "$pkg")"
-  installed="$(installed_version "$pkg")"
-  wanted_arch=""
-  [[ "$pkg" != *:* ]] || wanted_arch="${pkg##*:}"
-
-  if [[ -n "$candidate" && "$candidate" != "(none)" ]]; then
-    version="$candidate"
-    version_source="APT candidate"
-  elif [[ -n "$installed" ]]; then
-    version="$installed"
-    version_source="installed version (no APT candidate)"
-  else
-    echo "No APT candidate or installed version for real package: $pkg" | tee -a "$MISSING"
-    continue
-  fi
-
-  printf '[%d/%d] %s=%s (%s)\n' "$COUNT" "$TOTAL" "$pkg" "$version" "$version_source"
-  DOWNLOAD_LOG="$WORK/apt-download.log"
-  if (cd "$B/apt-debs" && apt-get download "$pkg=$version" >"$DOWNLOAD_LOG" 2>&1); then
-    continue
-  fi
-
-  cached="$(find_cached_deb "$pkg" "$version" "$wanted_arch" || true)"
-  if [[ -n "$cached" ]]; then
-    cp -n "$cached" "$B/apt-debs/"
-    continue
-  fi
-
-  cat "$DOWNLOAD_LOG" >&2
-  echo "Could not obtain dependency package: $pkg=$version ($version_source)" | tee -a "$MISSING"
-done
-
-if [[ -s "$MISSING" ]]; then
-  echo
-  cat "$MISSING"
-  echo "No offline archive was created. Check the APT mirror or build against a matching Kali snapshot."
-  exit 1
-fi
+echo "[2/4] Download APT-selected versions"
+( cd "$B/apt-debs" && xargs -r -n 24 apt-get -o Acquire::Retries=2 download < "$WORK/package-specs" )
+( cd "$B" && dpkg-scanpackages --multiversion apt-debs /dev/null > Packages )
 
 shopt -s nullglob
 DEB_FILES=("$B"/apt-debs/*.deb)
@@ -248,7 +97,7 @@ done > "$B/debian-packages.lock"
 
 echo "[4/4] Create archive and checksum"
 tar -C "$WORK" -czf "$OUT/tsoding-emacs30-kali-amd64.tar.gz" bundle
-sha256sum "$OUT/tsoding-emacs30-kali-amd64.tar.gz" > "$OUT/SHA256SUMS"
+( cd "$OUT" && sha256sum tsoding-emacs30-kali-amd64.tar.gz > SHA256SUMS )
 echo "Offline bundle: $OUT/tsoding-emacs30-kali-amd64.tar.gz"
 echo "Checksum: $OUT/SHA256SUMS"
 echo "Debian packages included: ${#DEB_FILES[@]}"
