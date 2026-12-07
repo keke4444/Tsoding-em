@@ -1,5 +1,7 @@
+(setq package-check-signature t)
+
 (add-to-list 'package-archives
-             '("melpa" . "https://melpa.org/packages/") t)
+             '("melpa" . "https://mirrors.tuna.tsinghua.edu.cn/elpa/melpa/") t)
 ;; (add-to-list 'package-archives
 ;;              '("melpa-stable" . "https://stable.melpa.org/packages/") t)
 
