@@ -39,7 +39,7 @@ else
 fi
 
 echo "[3/8] Install helper tools"
-sudo apt-get install -y git curl ca-certificates astyle rsync
+sudo apt-get install -y git curl ca-certificates astyle rsync gnupg
 VERSION="$("$EMACS_BIN" --version | sed -n '1s/^GNU Emacs //p')"
 [[ "$VERSION" == 30.2 ]] || {
   echo "Expected $EMACS_BIN to be GNU Emacs 30.2, got: $VERSION"
