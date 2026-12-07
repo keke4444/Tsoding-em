@@ -37,7 +37,7 @@ sha256sum -c SHA256SUMS
 bash install-offline.sh tsoding-emacs30-kali-amd64.tar.gz
 ```
 
-The offline installer uses only local .deb files and does not run `apt-get -f install` (which could require network access). If dpkg reports unresolved dependencies, the bundle does not contain a complete dependency closure for the destination; use a matching source system and rebuild the archive.
+The offline installer verifies the checksums, simulates installation, then uses `apt-get --no-download install` with only the bundled .deb files. It does not run `apt-get -f install` or download packages. If APT reports missing dependencies in simulation, do not proceed; rebuild the archive with a complete dependency closure.
 
 ## Verify
 
